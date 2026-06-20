@@ -53,6 +53,20 @@ class DownloadSession:
     errors: list[str] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class MediaCandidate:
+    id: str
+    url: str
+    media_type: str
+    platform: str
+    label: str
+    download_url: str
+    original_url: str
+    expanded_url: str
+    media_id: str | None = None
+    downloader: str = "direct"
+
+
 class PlatformAdapter:
     name = "unknown"
 
@@ -65,63 +79,149 @@ class PlatformAdapter:
     def media_id(self, url: str) -> str | None:
         return None
 
-    def download(self, url: str, root_dir: Path, options: DownloadOptions, logger: LogFn) -> DownloadSession:
+    def parse_candidates(self, url: str, options: DownloadOptions, logger: LogFn) -> list[MediaCandidate]:
         raise NotImplementedError
+
+    def download_selected(
+        self,
+        candidates: list[MediaCandidate],
+        root_dir: Path,
+        logger: LogFn,
+    ) -> DownloadSession:
+        raise NotImplementedError
+
+    def download(self, url: str, root_dir: Path, options: DownloadOptions, logger: LogFn) -> DownloadSession:
+        candidates = self.parse_candidates(url, options, logger)
+        if not candidates:
+            output_dir = safe_output_dir(root_dir, self.name, self.media_id(url))
+            output_dir.mkdir(parents=True, exist_ok=True)
+            copy_readme_note(output_dir)
+            message = "未在公开页面中发现可直接下载的媒体地址。"
+            logger(message)
+            return DownloadSession(
+                original_url=url,
+                expanded_url=url,
+                platform=self.name,
+                media_id=self.media_id(url),
+                output_dir=output_dir,
+                errors=[message],
+            )
+        return self.download_selected(candidates, root_dir, logger)
 
 
 class PublicPageAdapter(PlatformAdapter):
     cdn_hosts: tuple[str, ...] = ()
+    ytdlp_selectable_fallback = False
+    empty_parse_retries = 0
 
-    def download(self, url: str, root_dir: Path, options: DownloadOptions, logger: LogFn) -> DownloadSession:
-        output_dir = safe_output_dir(root_dir, self.name, self.media_id(url))
+    def parse_candidates(self, url: str, options: DownloadOptions, logger: LogFn) -> list[MediaCandidate]:
+        if not options.allowed_kinds:
+            raise DownloadError("请至少选择图片或视频中的一种。")
+
+        candidate_urls: list[str] = []
+        last_error: Exception | None = None
+        for attempt in range(self.empty_parse_retries + 1):
+            if attempt == 0:
+                logger("开始公开页面解析。")
+            else:
+                logger(f"未发现候选，重试公开页面解析 {attempt}/{self.empty_parse_retries}。")
+            try:
+                html_text = fetch_text(url)
+            except Exception as exc:  # noqa: BLE001 - produce actionable GUI error
+                last_error = exc
+                continue
+            candidate_urls = self._media_candidates(html_text, options)
+            if candidate_urls:
+                break
+        if not candidate_urls and last_error is not None:
+            raise DownloadError(f"公开页面读取失败：{last_error}") from last_error
+
+        candidates: list[MediaCandidate] = []
+        for index, media_url in enumerate(candidate_urls, start=1):
+            media_kind = media_kind_from_url(media_url) or self._kind_from_host(media_url) or "media"
+            if media_kind not in options.allowed_kinds:
+                continue
+            candidates.append(
+                MediaCandidate(
+                    id="",
+                    url=media_url,
+                    media_type=media_kind,
+                    platform=self.name,
+                    label=f"{self.name} {media_kind} {index}",
+                    download_url=url,
+                    original_url=url,
+                    expanded_url=url,
+                    media_id=self.media_id(url),
+                )
+            )
+
+        has_video = any(candidate.media_type == "video" for candidate in candidates)
+        if (
+            options.download_videos
+            and self.ytdlp_selectable_fallback
+            and YTDLP_EXE.exists()
+            and not has_video
+        ):
+            candidates.append(
+                MediaCandidate(
+                    id="",
+                    url=url,
+                    media_type="video",
+                    platform=self.name,
+                    label=f"{self.name} yt-dlp 视频候选",
+                    download_url=url,
+                    original_url=url,
+                    expanded_url=url,
+                    media_id=self.media_id(url),
+                    downloader="yt-dlp",
+                )
+            )
+
+        logger(f"发现候选媒体 {len(candidates)} 个。")
+        return candidates
+
+    def download_selected(
+        self,
+        candidates: list[MediaCandidate],
+        root_dir: Path,
+        logger: LogFn,
+    ) -> DownloadSession:
+        if not candidates:
+            raise DownloadError("请先选择至少一个媒体。")
+
+        first = candidates[0]
+        output_dir = safe_output_dir(root_dir, first.platform, first.media_id)
         output_dir.mkdir(parents=True, exist_ok=True)
         copy_readme_note(output_dir)
 
         session = DownloadSession(
-            original_url=url,
-            expanded_url=url,
-            platform=self.name,
-            media_id=self.media_id(url),
+            original_url=first.original_url,
+            expanded_url=first.expanded_url,
+            platform=first.platform,
+            media_id=first.media_id,
             output_dir=output_dir,
         )
 
-        if not options.allowed_kinds:
-            raise DownloadError("请至少选择图片或视频中的一种。")
+        for index, candidate in enumerate(candidates, start=1):
+            if candidate.downloader == "yt-dlp":
+                logger(f"下载选中视频：{candidate.label}")
+                ytdlp_files = self._download_with_ytdlp(candidate.download_url, output_dir, logger)
+                session.generated_files.extend(ytdlp_files)
+                if not ytdlp_files:
+                    session.errors.append(f"{candidate.label} 未保存文件。")
+                continue
 
-        if options.download_videos:
-            ytdlp_files = self._download_with_ytdlp(url, output_dir, logger)
-            session.generated_files.extend(ytdlp_files)
-            if ytdlp_files:
-                logger("yt-dlp 下载完成。")
-
-        logger("开始公开页面解析。")
-        try:
-            html_text = fetch_text(url)
-        except Exception as exc:  # noqa: BLE001 - produce actionable GUI error
-            message = f"公开页面读取失败：{exc}"
-            logger(message)
-            session.errors.append(message)
-            return session
-
-        candidate_urls = self._media_candidates(html_text, options)
-        if not candidate_urls:
-            message = "未在公开页面中发现可直接下载的媒体地址。"
-            logger(message)
-            session.errors.append(message)
-            return session
-
-        logger(f"发现候选媒体地址 {len(candidate_urls)} 个。")
-        for index, media_url in enumerate(candidate_urls, start=1):
-            media_kind = media_kind_from_url(media_url) or "media"
             result = download_media_url(
-                media_url,
+                candidate.url,
                 output_dir,
-                f"{self.name}_{index:03d}_{media_kind}",
-                options.allowed_kinds,
+                f"{candidate.platform}_{index:03d}_{candidate.media_type}",
+                {candidate.media_type},
                 logger=logger,
             )
             if result:
                 session.downloaded_files.append(result)
+            else:
+                session.errors.append(f"{candidate.label} 下载失败。")
         return session
 
     def _media_candidates(self, page_text: str, options: DownloadOptions) -> list[str]:
@@ -146,6 +246,14 @@ class PublicPageAdapter(PlatformAdapter):
         if any(cdn_host in host for cdn_host in self.cdn_hosts):
             return True
         return media_kind_from_url(url) is not None
+
+    def _kind_from_host(self, url: str) -> str | None:
+        host = urllib.parse.urlparse(url).netloc.lower()
+        if "webpic" in host or "image" in host or "pic" in host:
+            return "image"
+        if "video" in host or "vod" in host:
+            return "video"
+        return None
 
     def _download_with_ytdlp(self, url: str, output_dir: Path, logger: LogFn) -> list[Path]:
         if not YTDLP_EXE.exists():
@@ -189,6 +297,7 @@ class PublicPageAdapter(PlatformAdapter):
 
 class DouyinAdapter(PublicPageAdapter):
     name = "douyin"
+    ytdlp_selectable_fallback = True
     cdn_hosts = (
         "douyinpic.com",
         "douyinvod.com",
@@ -220,6 +329,7 @@ class DouyinAdapter(PublicPageAdapter):
 
 class XiaohongshuAdapter(PublicPageAdapter):
     name = "xiaohongshu"
+    empty_parse_retries = 2
     cdn_hosts = (
         "xhscdn.com",
         "xhscdn.net",
@@ -303,6 +413,8 @@ class XiaohongshuAdapter(PublicPageAdapter):
     def _looks_like_platform_media(self, url: str) -> bool:
         parsed = urllib.parse.urlparse(url)
         host = parsed.netloc.lower()
+        if not parsed.path or parsed.path == "/":
+            return False
         return host.startswith("sns-webpic") or host.startswith("sns-video")
 
     def _extract_note_image_urls(self, page_text: str) -> list[str]:
@@ -353,7 +465,7 @@ class XiaohongshuAdapter(PublicPageAdapter):
                         urls.append(url)
         for url in extract_candidate_urls(page_text):
             parsed = urllib.parse.urlparse(url)
-            if parsed.netloc.lower().startswith("sns-video") and url not in seen:
+            if self._is_xhs_media_url(url, "sns-video") and url not in seen:
                 seen.add(url)
                 urls.append(url)
         return urls
@@ -410,7 +522,7 @@ class XiaohongshuAdapter(PublicPageAdapter):
                 urls.extend(self._walk_media_urls(nested, host_prefix))
         elif isinstance(value, str):
             url = self._clean_media_url(value)
-            if url and urllib.parse.urlparse(url).netloc.lower().startswith(host_prefix):
+            if url and self._is_xhs_media_url(url, host_prefix):
                 urls.append(url)
         return urls
 
@@ -422,6 +534,14 @@ class XiaohongshuAdapter(PublicPageAdapter):
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
             return None
         return url
+
+    def _is_xhs_media_url(self, url: str, host_prefix: str) -> bool:
+        parsed = urllib.parse.urlparse(url)
+        return (
+            parsed.netloc.lower().startswith(host_prefix)
+            and bool(parsed.path)
+            and parsed.path != "/"
+        )
 
 
 ADAPTERS: tuple[PlatformAdapter, ...] = (
