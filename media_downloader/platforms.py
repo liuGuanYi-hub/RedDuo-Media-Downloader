@@ -120,6 +120,7 @@ class PublicPageAdapter(PlatformAdapter):
 
         candidate_urls: list[str] = []
         last_error: Exception | None = None
+        last_html_text = ""
         for attempt in range(self.empty_parse_retries + 1):
             if attempt == 0:
                 logger("开始公开页面解析。")
@@ -130,11 +131,16 @@ class PublicPageAdapter(PlatformAdapter):
             except Exception as exc:  # noqa: BLE001 - produce actionable GUI error
                 last_error = exc
                 continue
+            last_html_text = html_text
             candidate_urls = self._media_candidates(html_text, options)
             if candidate_urls:
                 break
         if not candidate_urls and last_error is not None:
             raise DownloadError(f"公开页面读取失败：{last_error}") from last_error
+        if not candidate_urls:
+            reason = self._empty_candidate_error(last_html_text)
+            if reason:
+                raise DownloadError(reason)
 
         candidates: list[MediaCandidate] = []
         for index, media_url in enumerate(candidate_urls, start=1):
@@ -179,6 +185,9 @@ class PublicPageAdapter(PlatformAdapter):
 
         logger(f"发现候选媒体 {len(candidates)} 个。")
         return candidates
+
+    def _empty_candidate_error(self, page_text: str) -> str | None:
+        return None
 
     def download_selected(
         self,
@@ -343,8 +352,15 @@ class XiaohongshuAdapter(PublicPageAdapter):
 
     def resolve_download_url(self, original_url: str, expanded_url: str) -> str:
         original_id = self.media_id(original_url)
-        if original_id and "xiaohongshu.com" in urllib.parse.urlparse(original_url).netloc.lower():
+        original_parsed = urllib.parse.urlparse(original_url)
+        if (
+            original_id
+            and "xiaohongshu.com" in original_parsed.netloc.lower()
+            and original_parsed.path.startswith("/explore/")
+        ):
             return original_url
+        if original_id and "xiaohongshu.com" in original_parsed.netloc.lower():
+            return self._build_note_url(original_id, original_url)
 
         expanded_id = self.media_id(expanded_url)
         if expanded_id:
@@ -409,6 +425,20 @@ class XiaohongshuAdapter(PublicPageAdapter):
             seen.add(url)
             candidates.append(url)
         return candidates
+
+    def _empty_candidate_error(self, page_text: str) -> str | None:
+        unavailable_markers = (
+            "你访问的页面不见了",
+            "当前笔记暂时无法浏览",
+            '"noteDetailMap":{"undefined"',
+            '"currentNoteId":undefined',
+        )
+        if any(marker in page_text for marker in unavailable_markers):
+            return (
+                "小红书返回“页面不见了/笔记暂时无法浏览”，当前公开网页没有下发媒体数据。"
+                "请确认笔记未删除、未设权限，或在浏览器里重新复制最新的公开分享链接。"
+            )
+        return None
 
     def _looks_like_platform_media(self, url: str) -> bool:
         parsed = urllib.parse.urlparse(url)

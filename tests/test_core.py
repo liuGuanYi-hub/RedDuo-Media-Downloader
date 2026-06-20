@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from media_downloader.core import MediaDownloader
 from media_downloader.platforms import DownloadOptions, MediaCandidate, XiaohongshuAdapter, find_adapter
-from media_downloader.utils import DownloadedFile
+from media_downloader.utils import DownloadError, DownloadedFile
 from media_downloader.utils import extract_candidate_urls, extract_urls, media_kind_from_url, sanitize_filename
 
 
@@ -107,6 +107,31 @@ class UtilityTests(unittest.TestCase):
             adapter.resolve_download_url(original, expanded),
             "https://www.xiaohongshu.com/explore/6a3695b3000000000f017bf7?xsec_token=abc%3D&xsec_source=pc_feed",
         )
+
+    def test_xiaohongshu_resolve_download_url_rebuilds_discovery_item_page(self) -> None:
+        adapter = XiaohongshuAdapter()
+        original = (
+            "https://www.xiaohongshu.com/discovery/item/6a3562b0000000000702d773?"
+            "source=webshare&xsec_token=abc%3D&xsec_source=pc_share"
+        )
+        expanded = "https://www.xiaohongshu.com/404?source=note&noteId=6a3562b0000000000702d773"
+
+        self.assertEqual(
+            adapter.resolve_download_url(original, expanded),
+            "https://www.xiaohongshu.com/explore/6a3562b0000000000702d773?xsec_token=abc%3D&xsec_source=pc_share",
+        )
+
+    def test_xiaohongshu_parse_raises_clear_error_for_unavailable_note(self) -> None:
+        adapter = XiaohongshuAdapter()
+        page = '<title>小红书 - 你访问的页面不见了</title>"noteDetailMap":{"undefined":{}}'
+
+        with patch("media_downloader.platforms.fetch_text", return_value=page):
+            with self.assertRaisesRegex(DownloadError, "页面不见了"):
+                adapter.parse_candidates(
+                    "https://www.xiaohongshu.com/explore/6a3562b0000000000702d773",
+                    DownloadOptions(download_images=True, download_videos=True),
+                    logger=lambda message: None,
+                )
 
     def test_parse_candidates_does_not_create_download_directory(self) -> None:
         page = (
